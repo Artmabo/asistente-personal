@@ -93,6 +93,43 @@ class GmailActions:
             return True
         return self._modify(msg_id, remove=["INBOX"])
 
+    def apply_labels_and_action(
+        self,
+        msg_id: str,
+        label_names: list[str],
+        archive: bool = False,
+        important: bool = False,
+    ) -> bool:
+        """Adds labels and optionally archives / marks important in ONE modify call.
+
+        Replaces N+1 separate `messages.modify` requests per message (one per
+        label plus one for the action) with a single request.
+        """
+        add_ids = []
+        for name in label_names:
+            label_id = self.ensure_label(name)
+            if label_id:
+                add_ids.append(label_id)
+            else:
+                logger.warning(f"Skipping label '{name}' on {msg_id}: could not resolve id")
+        if important:
+            add_ids.append("IMPORTANT")
+        remove_ids = ["INBOX"] if archive else []
+
+        if not add_ids and not remove_ids:
+            return True
+        if self.dry_run:
+            logger.info(
+                f"[DRY RUN] modify {msg_id}: labels={label_names}"
+                f"{' +IMPORTANT' if important else ''}{' archive' if archive else ''}"
+            )
+            return True
+        return self._modify(msg_id, add=add_ids, remove=remove_ids)
+
+    def call_with_retry(self, method, **kwargs):
+        """Public wrapper around the retrying API executor (returns None on failure)."""
+        return self._call(method, **kwargs)
+
     def trash(self, msg_id: str) -> bool:
         if self.dry_run:
             logger.info(f"[DRY RUN] trash → {msg_id}")
@@ -140,6 +177,15 @@ class GmailActions:
                     delay *= 2
                     continue
                 logger.error(f"API error {status} on attempt {attempt}: {e}")
+                return None
+            except (OSError, TimeoutError) as e:
+                # Transient network failure (connection reset, socket timeout, SSL EOF…)
+                if attempt < _MAX_RETRIES:
+                    logger.warning(f"Network error ({e!r}), retry {attempt}/{_MAX_RETRIES} in {delay:.1f}s")
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                logger.error(f"Network error after {attempt} attempts: {e!r}")
                 return None
         return None
 

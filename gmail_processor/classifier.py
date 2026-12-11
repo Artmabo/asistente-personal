@@ -10,7 +10,7 @@ Priority order (first match wins):
 """
 from dataclasses import dataclass, field
 from . import rules as cfg
-from .utils import get_header, extract_email_address
+from .utils import get_header, extract_email_address, domain_matches, find_contact_rule_key
 
 
 @dataclass
@@ -31,15 +31,14 @@ class EmailClassifier:
         label_ids = message.get("labelIds", [])
 
         sender  = extract_email_address(get_header(headers, "From"))
-        domain  = sender.split("@")[-1] if "@" in sender else ""
+        domain  = sender.rsplit("@", 1)[-1] if "@" in sender else ""
         subject = get_header(headers, "Subject")
         search_text = f"{sender} {subject}"
 
         # 1. Contact rules (highest priority — always protected)
-        # Supports exact email matches AND domain-prefix entries like "@anahuac.mx"
-        contact_key = sender if sender in cfg.CONTACT_RULES else (
-            f"@{domain}" if domain and f"@{domain}" in cfg.CONTACT_RULES else None
-        )
+        # Supports exact email matches AND domain entries like "@anahuac.mx"
+        # (which also cover subdomains such as "red.anahuac.mx").
+        contact_key = find_contact_rule_key(sender, cfg.CONTACT_RULES)
         if contact_key:
             rule = cfg.CONTACT_RULES[contact_key]
             action = "mark_important" if rule.get("mark_important") else "label_only"
@@ -51,7 +50,13 @@ class EmailClassifier:
             )
 
         # 2. Keyword rules
+        # Senders from trusted (mark_important) domains are never trashed by a
+        # keyword match — e.g. a bank email whose subject says "premio" or that
+        # carries an "unsubscribe" footer must fall through to its domain rule.
+        trusted = _is_trusted_domain(domain)
         for rule in cfg.KEYWORD_RULES:
+            if trusted and rule["action"] == "trash":
+                continue
             if _matches_any(search_text, rule["keywords"], rule.get("case_sensitive", False)):
                 return Classification(
                     email_type="spam" if rule["action"] == "trash" else "important",
@@ -72,7 +77,7 @@ class EmailClassifier:
 
         # 4. Domain rules
         for rule in cfg.DOMAIN_RULES:
-            if domain in rule["domains"]:
+            if domain_matches(domain, rule["domains"]):
                 return Classification(
                     email_type="important",
                     action=rule["action"],
@@ -85,6 +90,20 @@ class EmailClassifier:
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _is_trusted_domain(domain: str) -> bool:
+    """True if `domain` belongs to a mark_important DOMAIN_RULE or a cleanup safe domain."""
+    if not domain:
+        return False
+    trusted = [
+        d
+        for rule in cfg.DOMAIN_RULES
+        if rule.get("action") == "mark_important"
+        for d in rule["domains"]
+    ]
+    trusted += cfg.CLEANUP_RULES.get("safe_domains", [])
+    return domain_matches(domain, trusted)
+
 
 def _matches_any(text: str, keywords: list[str], case_sensitive: bool) -> bool:
     haystack = text if case_sensitive else text.lower()

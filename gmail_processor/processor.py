@@ -109,20 +109,34 @@ class GmailProcessor:
     # ── Internal ──────────────────────────────────────────────────────────────
 
     def _process_one(self, msg_id: str):
-        try:
-            message = self.service.users().messages().get(
-                userId="me",
-                id=msg_id,
-                format="metadata",
-                metadataHeaders=["From", "Subject", "Date"],
-            ).execute()
-        except HttpError as e:
-            logger.error(f"Could not fetch {msg_id}: {e}")
+        """Fetches, classifies and acts on one message.
+
+        Fetching goes through GmailActions' retry logic, so rate limits (429)
+        and transient network errors no longer silently drop the message.
+        Unexpected per-message failures are counted as errors instead of
+        aborting the whole run; OAuth permission errors still propagate.
+        """
+        message = self.actions.call_with_retry(
+            self.service.users().messages().get,
+            userId="me",
+            id=msg_id,
+            format="metadata",
+            metadataHeaders=["From", "Subject", "Date"],
+        )
+        if message is None:
+            logger.error(f"Could not fetch {msg_id}")
             self.stats["errors"] += 1
             return
 
-        c = self.classifier.classify(message)
-        self._apply(msg_id, message, c)
+        try:
+            c = self.classifier.classify(message)
+            self._apply(msg_id, message, c)
+        except HttpError:
+            raise  # only permission errors escape GmailActions._call
+        except Exception as e:
+            logger.exception(f"Unexpected error processing {msg_id}: {e}")
+            self.stats["errors"] += 1
+            return
         self.stats["processed"] += 1
 
     def _apply(self, msg_id: str, message: dict, c: Classification):
@@ -135,10 +149,15 @@ class GmailProcessor:
             f" → {c.action}  labels={c.labels}  protected={c.protected}"
         )
 
-        # Apply all labels first
-        for label in c.labels:
-            if self.actions.add_label(msg_id, label):
-                self.stats["labeled"] += 1
+        archive   = c.action == "archive"
+        important = c.action == "mark_important"
+
+        # Labels + archive/important go out in a single messages.modify call
+        ok = self.actions.apply_labels_and_action(
+            msg_id, c.labels, archive=archive, important=important
+        )
+        if ok:
+            self.stats["labeled"] += len(c.labels)
 
         # Execute primary action
         match c.action:
@@ -150,11 +169,11 @@ class GmailProcessor:
                     self.stats["trashed"] += 1
 
             case "archive":
-                if self.actions.archive(msg_id):
+                if ok:
                     self.stats["archived"] += 1
 
             case "mark_important":
-                if self.actions.mark_important(msg_id):
+                if ok:
                     self.stats["important"] += 1
 
             case _:  # "label_only" or "unknown"
