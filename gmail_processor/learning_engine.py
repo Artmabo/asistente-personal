@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import rules as cfg
-from .utils import get_header, extract_email_address
+from .utils import get_header, extract_email_address, domain_matches, find_contact_rule_key
 
 logger = logging.getLogger("gmail_processor.learning")
 
@@ -264,7 +264,7 @@ class LearningEngine:
             score -= 8;  factors.append("-8  categoría Actualizaciones")
 
         for drule in cfg.DOMAIN_RULES:
-            if domain in drule["domains"]:
+            if domain_matches(domain, drule["domains"]):
                 if drule["action"] == "mark_important":
                     score += 35; factors.append(f"+35 dominio seguro ({domain})")
                 elif drule["action"] == "archive":
@@ -638,12 +638,10 @@ def _gate_reason(source: str, confidence: float, total: int) -> str:
 
 
 def _is_critical(sender: str, domain: str) -> bool:
-    if sender in cfg.CONTACT_RULES:
-        return True
-    if domain and f"@{domain}" in cfg.CONTACT_RULES:
+    if find_contact_rule_key(sender, cfg.CONTACT_RULES):
         return True
     return any(
-        domain in rule["domains"]
+        domain_matches(domain, rule["domains"])
         for rule in cfg.DOMAIN_RULES
         if rule.get("action") == "mark_important"
     )
