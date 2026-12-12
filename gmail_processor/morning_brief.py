@@ -1,7 +1,8 @@
 """
 MorningBrief: resumen diario instantáneo desde archivos JSON locales.
 Sin llamadas a Gmail ni a Anthropic — solo lectura de estado local.
-Resultado cacheado por 1 hora para no recalcular en cada recarga.
+Resultado cacheado por 1 hora para no recalcular en cada recarga; la caché
+se descarta antes si cambia alguno de los archivos de origen.
 """
 import json
 from datetime import datetime, timedelta
@@ -9,6 +10,15 @@ from pathlib import Path
 
 _CACHE_PATH = Path("morning_brief_cache.json")
 _TTL_HOURS  = 1
+
+# Archivos locales de los que se construye el resumen. Si alguno se modifica
+# después de generar la caché (p. ej. tras una limpieza o al clasificar
+# contactos), la caché deja de ser válida aunque no haya pasado la hora.
+_SOURCE_FILES = (
+    "contact_profiles.json",
+    "analysis_state.json",
+    "cleanup_summary.json",
+)
 
 
 class MorningBrief:
@@ -92,6 +102,8 @@ class MorningBrief:
                     })
             except Exception:
                 continue
+        # Más recientes primero: el resumen muestra solo los 5 primeros.
+        new_from_important.sort(key=lambda c: c["date"], reverse=True)
 
         # Last cleanup run info
         last_cleanup = self._read_json("cleanup_summary.json", {})
@@ -145,21 +157,46 @@ class MorningBrief:
     # ── Caché y persistencia ──────────────────────────────────────────────────
 
     def _load_cache(self) -> dict | None:
+        """Devuelve el resumen cacheado si sigue vigente, o None.
+
+        La caché es vigente si tiene menos de _TTL_HOURS y ningún archivo de
+        _SOURCE_FILES se ha modificado después de generarla.
+        """
         if not _CACHE_PATH.exists():
             return None
         try:
             data = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
             dt   = datetime.fromisoformat(data.get("generated_at", ""))
-            if (datetime.now() - dt) < timedelta(hours=_TTL_HOURS):
-                return data
         except Exception:
-            pass
-        return None
+            return None
+        if (datetime.now() - dt) >= timedelta(hours=_TTL_HOURS):
+            return None
+        if self._sources_changed_since(dt):
+            return None
+        return data
+
+    @staticmethod
+    def _sources_changed_since(moment: datetime) -> bool:
+        """True si algún archivo de origen se modificó después de `moment`."""
+        # generated_at se guarda con precisión de segundos; se compara con el
+        # segundo completo siguiente para no invalidar por redondeo.
+        threshold = moment.timestamp() + 1
+        for name in _SOURCE_FILES:
+            try:
+                if Path(name).stat().st_mtime > threshold:
+                    return True
+            except OSError:
+                continue  # archivo inexistente o inaccesible: no invalida
+        return False
 
     def _save_cache(self, brief: dict):
-        _CACHE_PATH.write_text(
-            json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        """Guarda el resumen; si falla el disco, el resumen se sirve igual."""
+        try:
+            _CACHE_PATH.write_text(
+                json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
 
     def _read_json(self, path: str, default: dict) -> dict:
         p = Path(path)
