@@ -77,11 +77,37 @@ _NOREPLY_RE = re.compile(
 )
 
 _MARKETING_WORDS = frozenset([
-    "oferta", "descuento", "promo", "promocion", "sale", "% off",
+    "oferta", "descuento", "promo", "promocion", "promoción", "sale", "% off",
     "unsubscribe", "newsletter", "deal", "gratis", "free", "winner",
     "ganador", "ganaste", "premio", "click here", "limited time",
     "exclusive", "exclusivo", "black friday", "cyber monday",
 ])
+
+
+def _compile_marketing_re(words: frozenset[str]) -> re.Pattern[str]:
+    """Builds one case-insensitive regex that matches any marketing word as a whole word.
+
+    Plain substring search produced false positives on personal mail:
+    "deal" matched "ideal", "free" matched "freelance", "sale" matched
+    "salesforce"/"wholesale" and "promo" matched "promover".  Each word now
+    has to stand on its own, optionally followed by a plural suffix ("s"/"es"),
+    so "ofertas", "promos" and "premios" still match.  Word boundaries are only
+    enforced on edges that are word characters, so "% off" keeps matching
+    "50% off".
+    """
+    parts = []
+    # Longest first so the alternation prefers the most specific phrase.
+    for word in sorted(words, key=len, reverse=True):
+        pattern = re.escape(word)
+        if word[:1].isalnum():
+            pattern = r"(?<!\w)" + pattern
+        if word[-1:].isalnum():
+            pattern += r"(?:e?s)?(?!\w)"
+        parts.append(pattern)
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+_MARKETING_RE = _compile_marketing_re(_MARKETING_WORDS)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -106,8 +132,8 @@ def _is_esp(addr: str) -> bool:
 
 
 def _has_marketing_subject(subjects: list[str]) -> bool:
-    text = " ".join(subjects).lower()
-    return any(w in text for w in _MARKETING_WORDS)
+    """Returns True if any subject contains a marketing word (whole-word match)."""
+    return any(s and _MARKETING_RE.search(s) for s in subjects)
 
 
 def _date_filter(days: int | None) -> str:
