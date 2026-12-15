@@ -206,29 +206,51 @@ class CleanupScheduler:
         )
 
 
-def format_next_run(iso: str | None) -> str:
-    """Convierte timestamp ISO a texto en español legible."""
+def format_next_run(iso: str | None, now: datetime | None = None) -> str:
+    """Convierte un timestamp ISO de la próxima ejecución a texto legible en español.
+
+    "hoy" / "mañana" / día de la semana se calculan por **día de calendario**,
+    no por horas transcurridas: a las 23:00, una ejecución a las 03:00 es
+    "mañana", y el lunes a las 10:00 una ejecución el miércoles a las 03:00 es
+    "el miércoles" (no "mañana").
+
+    APScheduler guarda ``next_run_time`` con zona horaria; se compara contra
+    la hora actual en esa misma zona para no restar fechas naive y aware
+    (lo que lanzaba TypeError y mostraba el ISO crudo).
+
+    Args:
+        iso: timestamp ISO 8601, con o sin zona horaria.
+        now: hora actual (para pruebas); por defecto ``datetime.now()`` en la
+             zona horaria de ``iso``.
+    """
     if not iso:
         return "No programada"
     try:
-        dt    = datetime.fromisoformat(iso)
-        now   = datetime.now()
-        delta = dt - now
-        if delta.total_seconds() < 0:
+        dt = datetime.fromisoformat(iso)
+        if now is None:
+            now = datetime.now(dt.tzinfo)
+        elif dt.tzinfo is not None and now.tzinfo is not None:
+            now = now.astimezone(dt.tzinfo)
+        elif (dt.tzinfo is None) != (now.tzinfo is None):
+            # Mezcla naive/aware: compara en hora local sin zona.
+            dt  = dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
+            now = now.astimezone().replace(tzinfo=None) if now.tzinfo else now
+
+        hora = dt.strftime("%H:%M")
+        seconds = (dt - now).total_seconds()
+        if seconds < 0:
             return f"atrasada — {dt.strftime('%d/%m/%Y a las %H:%M')}"
-        days  = delta.days
-        if days == 0:
-            h = delta.seconds // 3600
-            if h == 0:
-                m = delta.seconds // 60
-                return f"en {m} minutos"
-            return f"hoy a las {dt.strftime('%H:%M')}"
-        elif days == 1:
-            return f"mañana a las {dt.strftime('%H:%M')}"
-        elif days < 7:
+        if seconds < 3600:
+            return f"en {max(1, int(seconds // 60))} minutos"
+
+        days_ahead = (dt.date() - now.date()).days
+        if days_ahead == 0:
+            return f"hoy a las {hora}"
+        if days_ahead == 1:
+            return f"mañana a las {hora}"
+        if days_ahead < 7:
             dia = _DAYS_ES.get(dt.strftime("%A").lower(), dt.strftime("%A"))
-            return f"el {dia} a las {dt.strftime('%H:%M')}"
-        else:
-            return dt.strftime("%d/%m/%Y a las %H:%M")
-    except Exception:
-        return iso[:16].replace("T", " ") if iso else "—"
+            return f"el {dia} a las {hora}"
+        return dt.strftime("%d/%m/%Y a las %H:%M")
+    except (TypeError, ValueError, OverflowError):
+        return iso[:16].replace("T", " ")
